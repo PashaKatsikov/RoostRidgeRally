@@ -151,6 +151,10 @@ class _RelayPortalState extends State<RelayPortal> with WidgetsBindingObserver {
       if (!mounted) return;
       _installInsetGuard();
       _installZoomLock();
+      // Re-apply after rotation — WKWebView re-computes text-size-adjust on
+      // orientation flips and, without an explicit lock, the landscape "auto
+      // grown" font-size sticks after rotating back to portrait.
+      _installTextSizeGuard();
     });
   }
 
@@ -179,6 +183,7 @@ class _RelayPortalState extends State<RelayPortal> with WidgetsBindingObserver {
         _redirectAttempts = 0;
         _installInsetGuard();
         _installZoomLock();
+        _installTextSizeGuard();
         _installTapPolish();
         _installKeyboardLift();
         _installFocusScaleGuard();
@@ -375,6 +380,61 @@ class _RelayPortalState extends State<RelayPortal> with WidgetsBindingObserver {
     };
   });
   window.addEventListener('popstate', () => setTimeout(setVp, 150));
+})();
+''');
+  }
+
+  /// Locks WKWebView's automatic text inflation. Without this, iOS applies
+  /// `-webkit-text-size-adjust` when rotating to a wider viewport (landscape)
+  /// and the inflated size persists after rotating back to portrait — the
+  /// classic "text got bigger and stayed bigger" symptom. The guard is
+  /// idempotent (installed on every `onPageFinished` + re-applied after a
+  /// rotation reflow) so SPA navigations and orientation flips can't undo it.
+  void _installTextSizeGuard() {
+    _controller.runJavaScript(r'''
+(() => {
+  const tag = 'rrr-text-size-lock';
+  const apply = () => {
+    const head = document.head || document.documentElement;
+    if (!head) return;
+    let sheet = document.getElementById(tag);
+    if (!sheet) {
+      sheet = document.createElement('style');
+      sheet.id = tag;
+      // Insert LAST so cascade lets our !important win over site styles.
+      head.appendChild(sheet);
+    } else if (sheet.parentNode !== head || sheet.nextSibling !== null) {
+      // Site scripts may reorder <head>; keep our sheet at the end.
+      head.appendChild(sheet);
+    }
+    sheet.textContent =
+      'html{-webkit-text-size-adjust:100%!important;' +
+      'text-size-adjust:100%!important;}' +
+      'body,body *{-webkit-text-size-adjust:100%!important;' +
+      'text-size-adjust:100%!important;}';
+    // WKWebView also honours the inline attribute on <html>; belt-and-braces.
+    const root = document.documentElement;
+    if (root) {
+      root.style.setProperty('-webkit-text-size-adjust', '100%', 'important');
+      root.style.setProperty('text-size-adjust', '100%', 'important');
+    }
+  };
+  if (!window.__rrrTextSize) {
+    window.__rrrTextSize = true;
+    // Re-apply on every rotation and SPA route change so nothing can win.
+    window.addEventListener('orientationchange', () => setTimeout(apply, 60));
+    window.addEventListener('resize', () => setTimeout(apply, 60));
+    ['pushState', 'replaceState'].forEach((fn) => {
+      const orig = history[fn];
+      history[fn] = function(...a) {
+        const r = orig.apply(this, a);
+        setTimeout(apply, 80);
+        return r;
+      };
+    });
+    window.addEventListener('popstate', () => setTimeout(apply, 80));
+  }
+  apply();
 })();
 ''');
   }

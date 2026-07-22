@@ -24,13 +24,22 @@ class SplashScreen extends StatefulWidget {
 
 class _SplashScreenState extends State<SplashScreen>
     with TickerProviderStateMixin {
-  late final AnimationController _progressController;
-  late final Animation<double> _progress;
   late final AnimationController _dotsController;
   bool _navigated = false;
-  bool _animDone = false;
   RelayDestination? _destination;
+  // Live progress driven by the router pipeline (0..1). The bar tweens toward
+  // this value; it only reaches 1.0 when the destination has actually been
+  // resolved — never earlier, never later.
+  double _routerProgress = 0;
   Timer? _deadline;
+  // Bar fill tween duration — must match `_LoadingBar`'s TweenAnimationBuilder
+  // so we can wait for the visual fill to actually reach the edge before we
+  // navigate away from the splash.
+  static const Duration _barFillDuration = Duration(milliseconds: 320);
+  // A short "held full" beat AFTER the bar visually reaches 100%, so the user
+  // gets to see the completed bar before the next screen fades in. Total UX:
+  // bar reaches the end → this pause (~½ s) → app launches.
+  static const Duration _fullBarHold = Duration(milliseconds: 500);
 
   @override
   void initState() {
@@ -41,37 +50,13 @@ class _SplashScreenState extends State<SplashScreen>
       duration: const Duration(milliseconds: 1200),
     )..repeat();
 
-    _progressController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 2900),
-    );
-
-    // The bar eases toward ~90%, briefly holds, then completes to 100% only
-    // in the final moment right before the game launches.
-    _progress = TweenSequence<double>([
-      TweenSequenceItem(
-        tween: Tween(begin: 0.0, end: 0.9).chain(CurveTween(curve: Curves.easeOut)),
-        weight: 78,
-      ),
-      TweenSequenceItem(tween: ConstantTween(0.9), weight: 10),
-      TweenSequenceItem(
-        tween: Tween(begin: 0.9, end: 1.0).chain(CurveTween(curve: Curves.easeIn)),
-        weight: 12,
-      ),
-    ]).animate(_progressController);
-
-    _progressController.addStatusListener((status) {
-      if (status == AnimationStatus.completed) {
-        _animDone = true;
-        _maybeFinish();
-      }
-    });
-    _progressController.forward();
-
-    // Safety net: never hang on the splash if the pipeline stalls.
-    _deadline = Timer(const Duration(seconds: 8), () {
+    // Safety net: never hang on the splash if the pipeline stalls (bad DNS,
+    // AppsFlyer stuck, etc.). Falls through to the white game.
+    _deadline = Timer(const Duration(seconds: 12), () {
+      if (_navigated) return;
       _destination ??= const NativeLane();
-      _animDone = true;
+      _routerProgress = 1;
+      if (mounted) setState(() {});
       _maybeFinish();
     });
 
@@ -82,21 +67,47 @@ class _SplashScreenState extends State<SplashScreen>
     final router = widget.relayRouter;
     if (router == null) {
       _destination = const NativeLane();
+      if (mounted) setState(() => _routerProgress = 1);
       _maybeFinish();
       return;
     }
     try {
-      _destination = await router.resolve(onProgress: (_) {});
+      _destination = await router.resolve(
+        onProgress: (value) {
+          if (!mounted) return;
+          final clamped = value.clamp(0.0, 1.0);
+          // Progress is monotonic — never let it visually go backwards.
+          if (clamped > _routerProgress) {
+            setState(() => _routerProgress = clamped);
+          }
+        },
+      );
     } catch (_) {
       _destination = const NativeLane();
     }
+    if (mounted) setState(() => _routerProgress = 1);
     _maybeFinish();
   }
 
-  // Navigate only once BOTH the loading animation has finished (preserves the
-  // original splash timing/visuals) AND the gray-flow router has resolved.
-  void _maybeFinish() {
-    if (_navigated || !_animDone || _destination == null) return;
+  // Timing contract:
+  //   • router resolves → we set `_routerProgress = 1`
+  //   • bar tween fills the remaining distance in `_barFillDuration`
+  //   • we hold the full bar for `_fullBarHold`
+  //   • navigate.
+  // No arbitrary min-splash floor — a fast pipeline should feel fast; the
+  // tween itself gives the bar time to sweep across (~320 ms).
+  Future<void> _maybeFinish() async {
+    if (_navigated || _destination == null) return;
+
+    // Wait for the bar fill tween to actually reach the edge visually.
+    await Future<void>.delayed(_barFillDuration);
+    if (!mounted || _navigated) return;
+
+    // Held-full beat — the deliberate ~½-second pause the user sees between
+    // "bar reached the end" and "next screen starts fading in".
+    await Future<void>.delayed(_fullBarHold);
+    if (!mounted || _navigated) return;
+
     _route(_destination!);
   }
 
@@ -168,7 +179,6 @@ class _SplashScreenState extends State<SplashScreen>
   @override
   void dispose() {
     _deadline?.cancel();
-    _progressController.dispose();
     _dotsController.dispose();
     super.dispose();
   }
@@ -197,7 +207,10 @@ class _SplashScreenState extends State<SplashScreen>
                   const Spacer(flex: 2),
                   SizedBox(
                     width: barWidth,
-                    child: _LoadingBar(progress: _progress, height: 20 * s),
+                    child: _LoadingBar(
+                      progress: _routerProgress,
+                      height: 20 * s,
+                    ),
                   ),
                   SizedBox(height: 14 * s),
                   AnimatedBuilder(
@@ -227,11 +240,16 @@ class _SplashScreenState extends State<SplashScreen>
 class _LoadingBar extends StatelessWidget {
   const _LoadingBar({required this.progress, required this.height});
 
-  final Animation<double> progress;
+  /// Target progress in the [0, 1] range. The bar tweens toward this value
+  /// over 320 ms so router step-ups (0.28 → 0.48 → 0.72 → 1.0) glide instead
+  /// of snapping. Fill can only reach 1.0 when the router actually reports
+  /// completion — the visual is no longer time-based.
+  final double progress;
   final double height;
 
   @override
   Widget build(BuildContext context) {
+    final target = progress.clamp(0.0, 1.0);
     return Container(
       height: height,
       padding: const EdgeInsets.all(3),
@@ -244,11 +262,18 @@ class _LoadingBar extends StatelessWidget {
         borderRadius: BorderRadius.circular(30),
         child: Align(
           alignment: Alignment.centerLeft,
-          child: AnimatedBuilder(
-            animation: progress,
-            builder: (context, _) {
+          child: TweenAnimationBuilder<double>(
+            // Must match `_SplashScreenState._barFillDuration` — the splash
+            // waits for the tween to finish before triggering the hand-off,
+            // so both values are locked together.
+            duration: const Duration(milliseconds: 320),
+            curve: Curves.easeOut,
+            tween: Tween<double>(begin: 0, end: target),
+            builder: (context, value, _) {
               return FractionallySizedBox(
-                widthFactor: progress.value.clamp(0.0, 1.0),
+                // Keep a hairline of fill visible even at 0 so the empty state
+                // matches the previous look (no completely empty bar frame).
+                widthFactor: value <= 0 ? 0.001 : value,
                 child: Container(
                   decoration: const BoxDecoration(
                     gradient: AppGradients.goldButton,
